@@ -1,4 +1,4 @@
-# Pulse - a tray icon that shows how close you are to your Claude and ChatGPT
+# Pulse - a tray icon that shows how close you are to your Claude, ChatGPT and Muse
 # usage limits. Reads OAuth tokens already saved locally by `claude` and `codex`
 # CLIs and calls only the same free account-usage endpoints the Settings > Usage
 # pages use - no paid API/model calls, so it never burns tokens or credits.
@@ -31,6 +31,7 @@ Add-Type -AssemblyName System.Drawing
 $scriptDir      = Split-Path -Parent $MyInvocation.MyCommand.Path
 $claudeCredPath = Join-Path $env:USERPROFILE ".claude\.credentials.json"
 $codexAuthPath  = Join-Path $env:USERPROFILE ".codex\auth.json"
+$museUsagePath  = Join-Path $scriptDir "muse-usage.json"
 
 # Runs a local CLI command and returns its exit code (-1 on failure/timeout).
 # Both CLIs answer their login-status check from the cached credentials, so this
@@ -179,6 +180,26 @@ function Get-ChatGptUsage {
     }
 }
 
+# Muse has no local CLI/token on this PC: a pusher on the VM writes
+# muse-usage.json next to this script (only when the % changes, plus a
+# 15-minute heartbeat). If the file is missing or older than ~45 minutes
+# the reading is stale - show "?" and keep it out of the icon color so an
+# old number never lies.
+function Get-MuseUsage {
+    try {
+        $data = Get-Content $museUsagePath -Raw | ConvertFrom-Json
+        $updated = [DateTimeOffset]::FromUnixTimeSeconds([long]$data.updated_at).LocalDateTime
+        if (((Get-Date) - $updated).TotalMinutes -gt 45) { throw "stale" }
+        [PSCustomObject]@{
+            Weekly     = [int]$data.weekly_percent
+            ResetShort = [string]$data.reset_short
+            Ok         = $true
+        }
+    } catch {
+        [PSCustomObject]@{ Weekly = $null; ResetShort = $null; Ok = $false }
+    }
+}
+
 # Pulse tray mark: an ECG/heartbeat line. Color reflects the worse of the four
 # numbers - green under 70%, amber 70-89%, red 90%+, gray if a reading failed.
 function New-PulseIcon([Nullable[int]]$maxPercent) {
@@ -260,11 +281,15 @@ public class PulsePopup : Form {
     public Label lblClaudeWeekly;
     public Label lblGptSession;
     public Label lblGptWeekly;
+    public Label lblMuseReset;
+    public Label lblMuseWeekly;
+    public Label lblMuseLogin;
     public Label lblFooter;
     public Label lblClaudeLogin;
     public Label lblGptLogin;
     private System.Collections.Generic.List<Control> claudeCtl = new System.Collections.Generic.List<Control>();
     private System.Collections.Generic.List<Control> gptCtl = new System.Collections.Generic.List<Control>();
+    private System.Collections.Generic.List<Control> museCtl = new System.Collections.Generic.List<Control>();
 
     // Swaps a row's session/weekly numbers for a clickable "sign in" link.
     public void SetExpired(bool claude, bool expired) {
@@ -288,7 +313,7 @@ public class PulsePopup : Form {
     private Size S(int w, int h) { return new Size(S(w), S(h)); }
     private Point P(int x, int y) { return new Point(S(x), S(y)); }
 
-    public PulsePopup(Image claudeImg, Image gptImg) {
+    public PulsePopup(Image claudeImg, Image gptImg, Image museImg) {
         // Controls below are laid out with fixed pixel coordinates designed at
         // 100% scaling (96 DPI). WinForms' own AutoScale modes (Font/Dpi) proved
         // unreliable hosted inside powershell.exe, so instead every coordinate
@@ -304,13 +329,13 @@ public class PulsePopup : Form {
         this.ShowInTaskbar = false;
         this.TopMost = true;
         this.BackColor = Color.FromArgb(28,28,30);
-        this.Size = S(258, 128);
+        this.Size = S(258, 188);
 
         Font baseFont = new Font("Segoe UI", 9F);
         Font boldFont = new Font("Segoe UI", 9.5F, FontStyle.Bold);
         Color gray = Color.FromArgb(160,160,160);
 
-        AddRow(claudeImg, "Claude", 10, out lblClaudeSession, out lblClaudeWeekly, out lblClaudeLogin, claudeCtl, baseFont, boldFont, gray);
+        AddRow(claudeImg, "Claude", 10, "Sesion", "Semana", out lblClaudeSession, out lblClaudeWeekly, out lblClaudeLogin, claudeCtl, baseFont, boldFont, gray);
 
         var divider = new Panel();
         divider.BackColor = Color.FromArgb(55,55,58);
@@ -318,7 +343,17 @@ public class PulsePopup : Form {
         divider.Location = P(12, 63);
         this.Controls.Add(divider);
 
-        AddRow(gptImg, "ChatGPT", 70, out lblGptSession, out lblGptWeekly, out lblGptLogin, gptCtl, baseFont, boldFont, gray);
+        AddRow(gptImg, "ChatGPT", 70, "Sesion", "Semana", out lblGptSession, out lblGptWeekly, out lblGptLogin, gptCtl, baseFont, boldFont, gray);
+
+        var divider2 = new Panel();
+        divider2.BackColor = Color.FromArgb(55,55,58);
+        divider2.Size = S(234, 1);
+        divider2.Location = P(12, 123);
+        this.Controls.Add(divider2);
+
+        // Muse only reports a weekly % and its reset time (no session %),
+        // so the left slot shows when the weekly limit resets instead.
+        AddRow(museImg, "Muse", 130, "Reinicia", "Semana", out lblMuseReset, out lblMuseWeekly, out lblMuseLogin, museCtl, baseFont, boldFont, gray);
 
         lblFooter = new Label();
         lblFooter.Text = "";
@@ -331,7 +366,7 @@ public class PulsePopup : Form {
         this.Controls.Add(lblFooter);
     }
 
-    private void AddRow(Image img, string name, int y, out Label sessionVal, out Label weeklyVal,
+    private void AddRow(Image img, string name, int y, string leftLabel, string rightLabel, out Label sessionVal, out Label weeklyVal,
                          out Label loginLink, System.Collections.Generic.List<Control> rowCtl,
                          Font baseFont, Font boldFont, Color gray) {
         var pic = new PictureBox();
@@ -351,7 +386,7 @@ public class PulsePopup : Form {
         this.Controls.Add(nameLbl);
 
         var sLbl = new Label();
-        sLbl.Text = "Sesion";
+        sLbl.Text = leftLabel;
         sLbl.ForeColor = gray;
         sLbl.Font = baseFont;
         sLbl.AutoSize = true;
@@ -369,7 +404,7 @@ public class PulsePopup : Form {
         rowCtl.Add(sessionVal);
 
         var wLbl = new Label();
-        wLbl.Text = "Semana";
+        wLbl.Text = rightLabel;
         wLbl.ForeColor = gray;
         wLbl.Font = baseFont;
         wLbl.AutoSize = true;
@@ -402,8 +437,10 @@ Add-Type -TypeDefinition $csharp -ReferencedAssemblies System.Windows.Forms, Sys
 
 $claudeImg = [System.Drawing.Image]::FromFile((Join-Path $scriptDir "claude.png"))
 $gptImg    = [System.Drawing.Image]::FromFile((Join-Path $scriptDir "chatgpt.png"))
+$museImgPath = Join-Path $scriptDir "muse.png"
+$museImg   = if (Test-Path $museImgPath) { [System.Drawing.Image]::FromFile($museImgPath) } else { $claudeImg }
 
-$popup = New-Object PulsePopup($claudeImg, $gptImg)
+$popup = New-Object PulsePopup($claudeImg, $gptImg, $museImg)
 
 function Set-PercentLabel($lbl, $val, $ok) {
     if (-not $ok -or $null -eq $val) {
@@ -416,6 +453,17 @@ function Set-PercentLabel($lbl, $val, $ok) {
         if     ($val -ge 90) { [System.Drawing.Color]::FromArgb(255,99,99)  }
         elseif ($val -ge 70) { [System.Drawing.Color]::FromArgb(255,193,7) }
         else                  { [System.Drawing.Color]::FromArgb(98,214,124) }
+}
+
+function Set-ResetLabel($lbl, $text, $ok) {
+    if (-not $ok -or -not $text) {
+        $lbl.Text = "?"
+        $lbl.ForeColor = [System.Drawing.Color]::FromArgb(140,140,140)
+        return
+    }
+    $lbl.Text = $text
+    $lbl.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $lbl.ForeColor = [System.Drawing.Color]::FromArgb(160,160,160)
 }
 
 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
@@ -448,11 +496,14 @@ $popup.lblGptLogin.Add_Click({ Start-CliLogin "codex" })
 function Update-Tray {
     $claude = Get-ClaudeUsage
     $gpt    = Get-ChatGptUsage
+    $muse   = Get-MuseUsage
 
     Set-PercentLabel $popup.lblClaudeSession $claude.Session $claude.Ok
     Set-PercentLabel $popup.lblClaudeWeekly  $claude.Weekly  $claude.Ok
     Set-PercentLabel $popup.lblGptSession    $gpt.Session    $gpt.Ok
     Set-PercentLabel $popup.lblGptWeekly     $gpt.Weekly     $gpt.Ok
+    Set-ResetLabel   $popup.lblMuseReset     $muse.ResetShort $muse.Ok
+    Set-PercentLabel $popup.lblMuseWeekly    $muse.Weekly    $muse.Ok
 
     $script:signedOut.claude = [bool]$claude.Expired
     $script:signedOut.codex  = [bool]$gpt.Expired
@@ -462,7 +513,8 @@ function Update-Tray {
     $codexLoginItem.Visible  = $script:signedOut.codex
     $popup.lblFooter.Text = "actualizado $(Get-Date -Format 'HH:mm')"
 
-    $vals = @($claude.Session, $claude.Weekly, $gpt.Session, $gpt.Weekly) | Where-Object { $null -ne $_ }
+    $script:lastOtherVals = @($claude.Session, $claude.Weekly, $gpt.Session, $gpt.Weekly)
+    $vals = @($script:lastOtherVals + $muse.Weekly) | Where-Object { $null -ne $_ }
     $maxVal = if ($vals.Count -gt 0) { ($vals | Measure-Object -Maximum).Maximum } else { $null }
 
     $oldIcon = $notifyIcon.Icon
@@ -519,5 +571,23 @@ $refreshTimer = New-Object System.Windows.Forms.Timer
 $refreshTimer.Interval = 300000  # 5 minutes
 $refreshTimer.Add_Tick({ Update-Tray })
 $refreshTimer.Start()
+
+# The Muse JSON can change between the 5-minute polls (the VM pusher sends
+# it within a minute of a change), so re-read just that row every minute -
+# a local file read, no API calls - and repaint the icon from the cached
+# Claude/ChatGPT values plus the fresh Muse one.
+$museTimer = New-Object System.Windows.Forms.Timer
+$museTimer.Interval = 60000  # 1 minute
+$museTimer.Add_Tick({
+    $muse = Get-MuseUsage
+    Set-ResetLabel   $popup.lblMuseReset  $muse.ResetShort $muse.Ok
+    Set-PercentLabel $popup.lblMuseWeekly $muse.Weekly     $muse.Ok
+    $vals = @($script:lastOtherVals + $muse.Weekly) | Where-Object { $null -ne $_ }
+    $maxVal = if ($vals.Count -gt 0) { ($vals | Measure-Object -Maximum).Maximum } else { $null }
+    $oldIcon = $notifyIcon.Icon
+    $notifyIcon.Icon = New-PulseIcon $maxVal
+    if ($oldIcon) { $oldIcon.Dispose() }
+})
+$museTimer.Start()
 
 [System.Windows.Forms.Application]::Run()
